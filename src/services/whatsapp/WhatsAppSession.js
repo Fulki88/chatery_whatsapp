@@ -1,8 +1,9 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getContentType } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getContentType, generateWAMessageFromContent, proto } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const path = require('path');
 const fs = require('fs');
 const qrcode = require('qrcode');
+const { randomBytes } = require('crypto');
 
 const BaileysStore = require('./BaileysStore');
 const MessageFormatter = require('./MessageFormatter');
@@ -31,6 +32,9 @@ class WhatsAppSession {
         this.metadata = options.metadata || {};
         this.webhooks = options.webhooks || []; // Array of { url, events? }
         
+        // Tracks ack status of relayed button messages (diagnostics)
+        this._buttonAcks = new Map();
+
         // Load config if exists
         this._loadConfig();
     }
@@ -314,6 +318,13 @@ class WhatsAppSession {
 
         // Messages update (status: read, delivered, etc)
         this.socket.ev.on('messages.update', (updates) => {
+            for (const u of updates) {
+                const tracked = this._buttonAcks.get(u.key?.id);
+                if (tracked) {
+                    tracked.status = u.update?.status ?? tracked.status;
+                    console.log(`[BTNACK] ${this.sessionId} id=${u.key.id} mode=${tracked.mode} status=${JSON.stringify(u.update)}`);
+                }
+            }
             wsManager.emitMessageStatus(this.sessionId, updates);
         });
 
@@ -676,34 +687,242 @@ class WhatsAppSession {
         }
     }
 
-    async sendButton(chatId, text, footer, buttons, typingTime = 0) {
+    /**
+     * Build the raw message content for a button message.
+     *
+     * NOTE: verified 2026-09-19 against a WhatsApp Business account (platform smba)
+     * on a linked-device (Baileys) session — NONE of these render. Results:
+     *
+     *   interactive / interactive_plain / cta_url / single_select
+     *                     -> delivered (ack 3), recipient shows
+     *                        "This message couldn't load"
+     *   buttons, template -> no ack, silently dropped by the server
+     *   list, biz         -> rejected by the server with stub code 405
+     *
+     * Adding messageVersion, messageParamsJson, a header title, messageSecret, or
+     * building via proto fromObject changed nothing; the proto itself round-trips
+     * cleanly through encode/decode, so this is a server-side entitlement gate, not
+     * a malformed payload. Sending interactive buttons requires the official
+     * WhatsApp Cloud API. The modes are kept so they can be retried if WhatsApp
+     * changes behaviour.
+     *
+     * For a tappable choice UI that DOES work today, use sendPoll().
+     *
+     * @param {string} mode - 'interactive' (default) | 'interactive_plain' | 'cta_url'
+     *                        | 'single_select' | 'buttons' | 'template' | 'list' | 'biz'
+     * @param {string} text - Body text
+     * @param {string} footer - Footer text
+     * @param {Array<{id: string, displayText: string}>} buttons - Normalized buttons
+     */
+    _buildButtonContent(mode, text, footer, buttons) {
+        if (mode === 'buttons') {
+            // Legacy ButtonsMessage proto, built by hand (Baileys 7.x dropped the
+            // `buttons` shortcut on sendMessage).
+            return {
+                buttonsMessage: proto.Message.ButtonsMessage.create({
+                    contentText: text,
+                    footerText: footer || '',
+                    headerType: proto.Message.ButtonsMessage.HeaderType.EMPTY,
+                    buttons: buttons.map(btn => ({
+                        buttonId: btn.id,
+                        buttonText: { displayText: btn.displayText },
+                        type: proto.Message.ButtonsMessage.Button.Type.RESPONSE
+                    }))
+                })
+            };
+        }
+
+        if (mode === 'template') {
+            return {
+                templateMessage: proto.Message.TemplateMessage.create({
+                    hydratedTemplate: proto.Message.TemplateMessage.HydratedFourRowTemplate.create({
+                        hydratedContentText: text,
+                        hydratedFooterText: footer || '',
+                        hydratedButtons: buttons.map((btn, idx) => ({
+                            index: idx,
+                            quickReplyButton: {
+                                displayText: btn.displayText,
+                                id: btn.id
+                            }
+                        }))
+                    })
+                })
+            };
+        }
+
+        if (mode === 'list') {
+            return {
+                listMessage: proto.Message.ListMessage.create({
+                    title: 'Pilih salah satu',
+                    description: text,
+                    footerText: footer || '',
+                    buttonText: 'Lihat Pilihan',
+                    listType: proto.Message.ListMessage.ListType.SINGLE_SELECT,
+                    sections: [{
+                        title: 'Opsi',
+                        rows: buttons.map(btn => ({
+                            title: btn.displayText,
+                            rowId: btn.id
+                        }))
+                    }]
+                })
+            };
+        }
+
+        let nativeButtons;
+        if (mode === 'cta_url') {
+            nativeButtons = buttons.map(btn => ({
+                name: 'cta_url',
+                buttonParamsJson: JSON.stringify({
+                    display_text: btn.displayText,
+                    url: 'https://firovolution.com/?a=' + encodeURIComponent(btn.id),
+                    merchant_url: 'https://firovolution.com'
+                })
+            }));
+        } else if (mode === 'single_select') {
+            nativeButtons = [{
+                name: 'single_select',
+                buttonParamsJson: JSON.stringify({
+                    title: 'Lihat Pilihan',
+                    sections: [{
+                        title: 'Opsi',
+                        rows: buttons.map(btn => ({
+                            header: '',
+                            title: btn.displayText,
+                            description: '',
+                            id: btn.id
+                        }))
+                    }]
+                })
+            }];
+        } else {
+            nativeButtons = buttons.map(btn => ({
+                name: 'quick_reply',
+                buttonParamsJson: JSON.stringify({
+                    display_text: btn.displayText,
+                    id: btn.id
+                })
+            }));
+        }
+
+        const interactiveMessage = proto.Message.InteractiveMessage.create({
+            body: proto.Message.InteractiveMessage.Body.create({ text: text }),
+            footer: proto.Message.InteractiveMessage.Footer.create({ text: footer || '' }),
+            header: proto.Message.InteractiveMessage.Header.create({ hasMediaAttachment: false }),
+            nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+                buttons: nativeButtons
+            })
+        });
+
+        if (mode === 'interactive_plain' || mode === 'cta_url' || mode === 'single_select') {
+            return { interactiveMessage };
+        }
+
+        // WhatsApp encrypts nativeFlow responses with messageContextInfo.messageSecret,
+        // the same mechanism polls use. Without it the client cannot process the
+        // message and shows "This message couldn't load".
+        if (mode === 'biz') {
+            // Adds the <biz> native_flow stanza in sendButton(); server replies 405.
+            return {
+                messageContextInfo: {
+                    messageSecret: randomBytes(32),
+                    deviceListMetadata: {},
+                    deviceListMetadataVersion: 2
+                },
+                interactiveMessage
+            };
+        }
+
+        // Default: wrapped in viewOnce, which clients historically required for nativeFlow.
+        return {
+            viewOnceMessage: {
+                message: {
+                    messageContextInfo: {
+                        deviceListMetadata: {},
+                        deviceListMetadataVersion: 2
+                    },
+                    interactiveMessage
+                }
+            }
+        };
+    }
+
+    /**
+     * Send quick reply button message
+     * Sent as a raw proto message via relayMessage; Baileys 7.x has no helper for
+     * buttons and silently drops the legacy `buttons` key on sendMessage.
+     * @param {string} chatId - Chat ID
+     * @param {string} text - Body text
+     * @param {string} footer - Footer text
+     * @param {Array<string|Object>} buttons - ['Label'] or [{ id, displayText }] (max 3)
+     * @param {number} typingTime - Typing duration in ms
+     * @param {string} mode - Wire format, see _buildButtonContent(). WhatsApp currently
+     *                        renders none of them from a linked-device session; use
+     *                        sendPoll() for a choice UI that works.
+     */
+    async sendButton(chatId, text, footer, buttons, typingTime = 0, mode = 'interactive') {
         try {
             if (!this.socket || this.connectionStatus !== 'connected') {
                 return { success: false, message: 'Session not connected' };
             }
 
+            const normalizedButtons = (buttons || []).slice(0, 3).map((btn, idx) => {
+                if (typeof btn === 'string') {
+                    return { id: `btn_${idx}`, displayText: btn };
+                }
+                return {
+                    id: btn.id || btn.buttonId || `btn_${idx}`,
+                    displayText: btn.displayText || btn.text || btn.label || `Option ${idx + 1}`
+                };
+            });
+
+            if (normalizedButtons.length === 0) {
+                return { success: false, message: 'At least one button is required' };
+            }
+
             const jid = this.formatChatId(chatId);
-            
+
             // Simulate typing if typingTime > 0
             await this._simulateTyping(jid, typingTime);
-            
-            const result = await this.socket.sendMessage(jid, {
-                text: text,
-                footer: footer,
-                buttons: buttons.map((btn, idx) => ({
-                    buttonId: `btn_${idx}`,
-                    buttonText: { displayText: btn },
-                    type: 1
-                })),
-                headerType: 1
+
+            const content = this._buildButtonContent(mode, text, footer, normalizedButtons);
+            const waMessage = generateWAMessageFromContent(jid, content, {
+                userJid: this.socket.user.id
             });
+
+            this._buttonAcks.set(waMessage.key.id, { mode, status: 'relayed', at: Date.now() });
+            if (this._buttonAcks.size > 50) {
+                this._buttonAcks.delete(this._buttonAcks.keys().next().value);
+            }
+
+            // Official interactive senders attach a <biz> stanza marking the message
+            // as a native_flow; without it clients refuse to render the buttons.
+            const relayOptions = { messageId: waMessage.key.id };
+            if (mode === 'biz') {
+                relayOptions.additionalNodes = [{
+                    tag: 'biz',
+                    attrs: {},
+                    content: [{
+                        tag: 'interactive',
+                        attrs: { type: 'native_flow', v: '1' },
+                        content: [{
+                            tag: 'native_flow',
+                            attrs: { name: 'quick_reply' }
+                        }]
+                    }]
+                }];
+            }
+
+            await this.socket.relayMessage(jid, waMessage.message, relayOptions);
+            console.log(`[BTNSEND] ${this.sessionId} id=${waMessage.key.id} mode=${mode} keys=${Object.keys(waMessage.message).join(',')}`);
 
             return {
                 success: true,
                 message: 'Button message sent successfully',
                 data: {
-                    messageId: result.key.id,
+                    messageId: waMessage.key.id,
                     chatId: jid,
+                    mode: mode,
                     timestamp: new Date().toISOString()
                 }
             };

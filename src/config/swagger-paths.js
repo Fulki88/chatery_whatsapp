@@ -485,7 +485,17 @@
  *   post:
  *     tags: [Messaging]
  *     summary: Send button message
- *     description: Send a message with interactive buttons
+ *     description: |
+ *       Send a message with quick reply buttons (max 3).
+ *
+ *       WARNING (verified 2026-09-19): button messages do NOT render when sent from
+ *       a linked-device (Baileys) session. interactive/interactive_plain/cta_url/
+ *       single_select are delivered (ack 3) but the recipient sees "This message
+ *       couldn't load"; buttons/template are dropped with no ack; list and biz are
+ *       rejected by the server with stub code 405. This is a server-side entitlement
+ *       gate — real buttons need the official WhatsApp Cloud API. Use
+ *       /chats/send-poll for a tappable choice UI that works. The mode parameter is
+ *       kept for future retries.
  *     requestBody:
  *       required: true
  *       content:
@@ -505,15 +515,27 @@
  *                 type: string
  *               buttons:
  *                 type: array
+ *                 maxItems: 3
+ *                 description: |
+ *                   Button labels as plain strings, or objects with a custom
+ *                   reply id: [{ "id": "paid", "displayText": "Konfirmasi Diterima" }]
  *                 items:
- *                   type: object
- *                   properties:
- *                     buttonId:
- *                       type: string
- *                     buttonText:
- *                       type: string
+ *                   oneOf:
+ *                     - type: string
+ *                     - type: object
+ *                       properties:
+ *                         id:
+ *                           type: string
+ *                         displayText:
+ *                           type: string
+ *                 example: ["Konfirmasi Diterima", "Belum Diterima", "Hubungi Admin"]
  *               typingTime:
  *                 type: integer
+ *               mode:
+ *                 type: string
+ *                 enum: [interactive, interactive_plain, cta_url, single_select, buttons, template, list, biz]
+ *                 default: interactive
+ *                 description: Wire format used to encode the buttons
  *     responses:
  *       200:
  *         description: Button message sent

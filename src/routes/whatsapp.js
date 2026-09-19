@@ -445,7 +445,7 @@ router.post('/chats/send-contact', checkSession, async (req, res) => {
 // Send button message
 router.post('/chats/send-button', checkSession, async (req, res) => {
     try {
-        const { chatId, text, footer, buttons, typingTime = 0 } = req.body;
+        const { chatId, text, footer, buttons, typingTime = 0, mode = 'interactive' } = req.body;
         
         if (!chatId || !text || !buttons || !Array.isArray(buttons)) {
             return res.status(400).json({
@@ -454,7 +454,7 @@ router.post('/chats/send-button', checkSession, async (req, res) => {
             });
         }
 
-        const result = await req.session.sendButton(chatId, text, footer || '', buttons, typingTime);
+        const result = await req.session.sendButton(chatId, text, footer || '', buttons, typingTime, mode);
         res.json(result);
     } catch (error) {
         res.status(500).json({

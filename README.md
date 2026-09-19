@@ -522,14 +522,40 @@ POST /chats/send-button
 }
 ```
 
+> **⚠️ Buttons do not work (verified 2026-09-19).** Tested exhaustively against a
+> WhatsApp Business account (`platform: smba`) on a linked-device Baileys session,
+> with the recipient side checked directly in WhatsApp Web:
+>
+> | Format | Server | Recipient |
+> |--------|--------|-----------|
+> | `interactive`, `interactive_plain`, `cta_url`, `single_select` | accepted, ack 3 | "This message couldn't load" |
+> | `buttons` (legacy proto), `template` | no ack, dropped | nothing |
+> | `list`, `biz` (with `<biz>` native_flow stanza) | rejected, stub code 405 | nothing |
+> | **poll** (`/chats/send-poll`) | accepted | **renders, tappable** |
+>
+> Adding `messageVersion`, `messageParamsJson`, a header title, `messageSecret`, or
+> building via `fromObject` changed nothing, and the proto round-trips cleanly
+> through encode/decode — so this is a **server-side entitlement gate**, not a
+> malformed payload. Real interactive buttons require the official WhatsApp Cloud
+> API. The `mode` parameter is kept so the formats can be retried if WhatsApp
+> changes behaviour.
+>
+> **Use [Send Poll](#send-poll-message) instead** for a tappable choice UI; the vote
+> comes back as a `pollUpdateMessage`.
+
+Sent as a raw proto message via `relayMessage`; Baileys 7.x has no helper for buttons
+and silently drops the legacy `buttons` key passed to `sendMessage`.
+
+
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `sessionId` | string | Required. Session ID |
 | `chatId` | string | Required. Phone number or group ID |
 | `text` | string | Required. Button message text |
 | `footer` | string | Optional. Footer text |
-| `buttons` | array | Required. Array of button labels (max 3) |
+| `buttons` | array | Required. Array of button labels (max 3). Also accepts objects with a custom reply id: `[{ "id": "paid", "displayText": "Konfirmasi Diterima" }]` |
 | `typingTime` | number | Optional. Typing duration in ms (default: 0) |
+| `mode` | string | Optional. Wire format: `interactive` (default), `interactive_plain`, `cta_url`, `single_select`, `buttons`, `template`, `list`, `biz`. None render — see warning above |
 
 #### Send Presence Update
 ```http
