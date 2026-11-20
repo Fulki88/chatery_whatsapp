@@ -314,6 +314,10 @@
                     addEvent('message.sent', data);
                 });
                 
+                socket.on('webhook.delivery', (data) => {
+                    addEvent('webhook.delivery', data, data.ok ? 'info' : 'error');
+                });
+
                 socket.on('message.update', (data) => {
                     addEvent('message.update', data);
                 });

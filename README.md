@@ -994,6 +994,7 @@ socket.emit('unsubscribe', 'mysession');
 | `call` | Incoming call | `{ sessionId, call, timestamp }` |
 | `labels` | Labels updated (business) | `{ sessionId, labels, timestamp }` |
 | `logged.out` | Session logged out | `{ sessionId, message, timestamp }` |
+| `webhook.delivery` | Result of each webhook POST (diagnostics) | `{ sessionId, url, event, ok, status, durationMs, error, attemptedAt, timestamp }` |
 
 ### Example: Listen for Messages
 
@@ -1124,6 +1125,11 @@ All configured webhook endpoints will receive POST requests with this format:
 | `message.sent` | Message sent confirmation |
 
 Set `events: ["all"]` to receive all events, or specify individual events per webhook.
+
+Every webhook attempt is also reported on the WebSocket as a `webhook.delivery` event
+(`ok`, HTTP `status` or `null` on a network error, `durationMs`, and `error` holding the
+first 300 characters of a non-2xx response body or the network error message), so you can
+debug deliveries from the session's subscribers without access to the receiving server.
 
 ### WebSocket Stats
 

@@ -178,6 +178,15 @@ class WebSocketManager {
     }
 
     /**
+     * Emit the result of a webhook POST (diagnostics)
+     * @param {string} sessionId - Session ID
+     * @param {Object} delivery - { url, event, ok, status, durationMs, error, attemptedAt }
+     */
+    emitWebhookDelivery(sessionId, delivery) {
+        this.emitToSession(sessionId, 'webhook.delivery', delivery);
+    }
+
+    /**
      * Emit message deleted/revoked
      */
     emitMessageRevoke(sessionId, key, participant) {

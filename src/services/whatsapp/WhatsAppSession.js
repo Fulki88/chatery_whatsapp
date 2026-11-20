@@ -131,6 +131,8 @@ class WhatsAppSession {
                 return;
             }
             
+            const attemptedAt = new Date().toISOString();
+            const startedAt = Date.now();
             try {
                 const response = await fetch(webhook.url, {
                     method: 'POST',
@@ -143,11 +145,34 @@ class WhatsAppSession {
                     body: JSON.stringify(payload)
                 });
                 
+                // Drain the body so the connection is released; keep a short snippet for diagnostics
+                const body = await response.text().catch(() => '');
+
                 if (!response.ok) {
                     console.log(`⚠️ [${this.sessionId}] Webhook to ${webhook.url} failed: ${response.status}`);
                 }
+
+                wsManager.emitWebhookDelivery(this.sessionId, {
+                    url: webhook.url,
+                    event,
+                    ok: response.ok,
+                    status: response.status,
+                    durationMs: Date.now() - startedAt,
+                    error: response.ok ? null : (body.slice(0, 300) || response.statusText || null),
+                    attemptedAt
+                });
             } catch (error) {
                 console.log(`⚠️ [${this.sessionId}] Webhook to ${webhook.url} error:`, error.message);
+
+                wsManager.emitWebhookDelivery(this.sessionId, {
+                    url: webhook.url,
+                    event,
+                    ok: false,
+                    status: null,
+                    durationMs: Date.now() - startedAt,
+                    error: error.cause?.code ? `${error.message}: ${error.cause.code}` : error.message,
+                    attemptedAt
+                });
             }
         });
         
