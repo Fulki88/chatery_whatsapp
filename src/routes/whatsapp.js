@@ -454,6 +454,21 @@ router.post('/chats/send-button', checkSession, async (req, res) => {
             });
         }
 
+        const allowedModes = ['interactive', 'interactive_plain', 'cta_url', 'single_select', 'buttons', 'template', 'list', 'biz'];
+        if (!allowedModes.includes(mode)) {
+            return res.status(400).json({
+                success: false,
+                message: `Invalid mode. Allowed: ${allowedModes.join(', ')}`
+            });
+        }
+
+        if (buttons.length === 0 || buttons.length > 3) {
+            return res.status(400).json({
+                success: false,
+                message: 'buttons must contain 1 to 3 items'
+            });
+        }
+
         const result = await req.session.sendButton(chatId, text, footer || '', buttons, typingTime, mode);
         res.json(result);
     } catch (error) {

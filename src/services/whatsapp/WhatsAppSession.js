@@ -10,6 +10,55 @@ const MessageFormatter = require('./MessageFormatter');
 const wsManager = require('../websocket/WebSocketManager');
 
 /**
+ * Redact a webhook URL for the unauthenticated webhook.delivery WebSocket event:
+ * keep origin + pathname only (drops userinfo, query string and hash).
+ */
+function redactWebhookUrl(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        return u.origin + u.pathname;
+    } catch {
+        return '[invalid url]';
+    }
+}
+
+/**
+ * Read at most `maxChars` characters of a response body, giving up after
+ * `timeoutMs`. Always cancels the stream afterwards. Never throws.
+ */
+async function readCappedBody(response, maxChars = 300, timeoutMs = 5000) {
+    let reader;
+    try {
+        if (!response.body) return '';
+        reader = response.body.getReader();
+    } catch {
+        return '';
+    }
+
+    const decoder = new TextDecoder();
+    let text = '';
+    let timer;
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); });
+
+    try {
+        while (text.length < maxChars) {
+            const readPromise = reader.read();
+            readPromise.catch(() => {});
+            const result = await Promise.race([readPromise, timeout]);
+            if (!result || result.done) break;
+            text += decoder.decode(result.value, { stream: true });
+        }
+    } catch {
+        // ignore stream errors; return what we have
+    } finally {
+        clearTimeout(timer);
+        try { reader.cancel().catch(() => {}); } catch { /* ignore */ }
+    }
+
+    return text.slice(0, maxChars);
+}
+
+/**
  * WhatsApp Session Class
  * Mengelola satu sesi WhatsApp
  */
@@ -133,6 +182,7 @@ class WhatsAppSession {
             
             const attemptedAt = new Date().toISOString();
             const startedAt = Date.now();
+            const safeUrl = redactWebhookUrl(webhook.url);
             try {
                 const response = await fetch(webhook.url, {
                     method: 'POST',
@@ -145,27 +195,34 @@ class WhatsAppSession {
                     body: JSON.stringify(payload)
                 });
                 
-                // Drain the body so the connection is released; keep a short snippet for diagnostics
-                const body = await response.text().catch(() => '');
+                // Measured until headers arrived, before touching the body
+                const durationMs = Date.now() - startedAt;
 
-                if (!response.ok) {
+                let errorText = null;
+                if (response.ok) {
+                    // Release the connection without reading the body
+                    response.body?.cancel().catch(() => {});
+                } else {
                     console.log(`⚠️ [${this.sessionId}] Webhook to ${webhook.url} failed: ${response.status}`);
+                    // Keep a short snippet for diagnostics (max 300 chars, 5s cap)
+                    const snippet = await readCappedBody(response, 300, 5000);
+                    errorText = snippet || response.statusText || null;
                 }
 
                 wsManager.emitWebhookDelivery(this.sessionId, {
-                    url: webhook.url,
+                    url: safeUrl,
                     event,
                     ok: response.ok,
                     status: response.status,
-                    durationMs: Date.now() - startedAt,
-                    error: response.ok ? null : (body.slice(0, 300) || response.statusText || null),
+                    durationMs,
+                    error: errorText,
                     attemptedAt
                 });
             } catch (error) {
                 console.log(`⚠️ [${this.sessionId}] Webhook to ${webhook.url} error:`, error.message);
 
                 wsManager.emitWebhookDelivery(this.sessionId, {
-                    url: webhook.url,
+                    url: safeUrl,
                     event,
                     ok: false,
                     status: null,
@@ -843,9 +900,9 @@ class WhatsAppSession {
             return { interactiveMessage };
         }
 
-        // WhatsApp encrypts nativeFlow responses with messageContextInfo.messageSecret,
-        // the same mechanism polls use. Without it the client cannot process the
-        // message and shows "This message couldn't load".
+        // messageContextInfo.messageSecret (the same mechanism polls use to encrypt
+        // responses) is included here for parity with official clients. In testing it
+        // did not change rendering: see the docstring above.
         if (mode === 'biz') {
             // Adds the <biz> native_flow stanza in sendButton(); server replies 405.
             return {
@@ -895,9 +952,12 @@ class WhatsAppSession {
                 if (typeof btn === 'string') {
                     return { id: `btn_${idx}`, displayText: btn };
                 }
+                const legacyText = typeof btn.buttonText === 'string'
+                    ? btn.buttonText
+                    : btn.buttonText?.displayText;
                 return {
                     id: btn.id || btn.buttonId || `btn_${idx}`,
-                    displayText: btn.displayText || btn.text || btn.label || `Option ${idx + 1}`
+                    displayText: btn.displayText || btn.text || btn.label || legacyText || `Option ${idx + 1}`
                 };
             });
 
