@@ -14,7 +14,9 @@ router.get('/sessions', (req, res) => {
                 status: s.status,
                 isConnected: s.isConnected,
                 phoneNumber: s.phoneNumber,
-                name: s.name
+                name: s.name,
+                lastConnectedAt: s.lastConnectedAt,
+                reconnect: s.reconnect
             }))
         });
     } catch (error) {
@@ -74,7 +76,9 @@ router.get('/sessions/:sessionId/status', (req, res) => {
                 phoneNumber: info.phoneNumber,
                 name: info.name,
                 metadata: info.metadata,
-                webhooks: info.webhooks
+                webhooks: info.webhooks,
+                lastConnectedAt: info.lastConnectedAt,
+                reconnect: info.reconnect
             }
         });
     } catch (error) {
@@ -445,7 +449,7 @@ router.post('/chats/send-contact', checkSession, async (req, res) => {
 // Send button message
 router.post('/chats/send-button', checkSession, async (req, res) => {
     try {
-        const { chatId, text, footer, buttons, typingTime = 0 } = req.body;
+        const { chatId, text, footer, buttons, typingTime = 0, mode = 'interactive' } = req.body;
         
         if (!chatId || !text || !buttons || !Array.isArray(buttons)) {
             return res.status(400).json({
@@ -454,7 +458,44 @@ router.post('/chats/send-button', checkSession, async (req, res) => {
             });
         }
 
-        const result = await req.session.sendButton(chatId, text, footer || '', buttons, typingTime);
+        const allowedModes = ['interactive', 'interactive_plain', 'cta_url', 'single_select', 'buttons', 'template', 'list', 'biz'];
+        if (!allowedModes.includes(mode)) {
+            return res.status(400).json({
+                success: false,
+                message: `Invalid mode. Allowed: ${allowedModes.join(', ')}`
+            });
+        }
+
+        if (buttons.length === 0 || buttons.length > 3) {
+            return res.status(400).json({
+                success: false,
+                message: 'buttons must contain 1 to 3 items'
+            });
+        }
+
+        const result = await req.session.sendButton(chatId, text, footer || '', buttons, typingTime, mode);
+        res.json(result);
+    } catch (error) {
+        res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+});
+
+// Send poll message
+router.post('/chats/send-poll', checkSession, async (req, res) => {
+    try {
+        const { chatId, question, options, multipleAnswers = false, typingTime = 0 } = req.body;
+        
+        if (!chatId || !question || !Array.isArray(options) || options.length < 2) {
+            return res.status(400).json({
+                success: false,
+                message: 'Missing required fields: chatId, question, options (min 2 items)'
+            });
+        }
+
+        const result = await req.session.sendPoll(chatId, question, options, multipleAnswers, typingTime);
         res.json(result);
     } catch (error) {
         res.status(500).json({

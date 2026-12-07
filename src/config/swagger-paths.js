@@ -485,7 +485,17 @@
  *   post:
  *     tags: [Messaging]
  *     summary: Send button message
- *     description: Send a message with interactive buttons
+ *     description: |
+ *       Send a message with quick reply buttons (max 3).
+ *
+ *       WARNING (verified 2026-09-19): button messages do NOT render when sent from
+ *       a linked-device (Baileys) session. interactive/interactive_plain/cta_url/
+ *       single_select are delivered (ack 3) but the recipient sees "This message
+ *       couldn't load"; buttons/template are dropped with no ack; list and biz are
+ *       rejected by the server with stub code 405. This is a server-side entitlement
+ *       gate — real buttons need the official WhatsApp Cloud API. Use
+ *       /chats/send-poll for a tappable choice UI that works. The mode parameter is
+ *       kept for future retries.
  *     requestBody:
  *       required: true
  *       content:
@@ -505,18 +515,88 @@
  *                 type: string
  *               buttons:
  *                 type: array
+ *                 maxItems: 3
+ *                 description: |
+ *                   Button labels as plain strings, or objects with a custom
+ *                   reply id: [{ "id": "paid", "displayText": "Konfirmasi Diterima" }]
  *                 items:
- *                   type: object
- *                   properties:
- *                     buttonId:
- *                       type: string
- *                     buttonText:
- *                       type: string
+ *                   oneOf:
+ *                     - type: string
+ *                     - type: object
+ *                       properties:
+ *                         id:
+ *                           type: string
+ *                         displayText:
+ *                           type: string
+ *                 example: ["Konfirmasi Diterima", "Belum Diterima", "Hubungi Admin"]
  *               typingTime:
  *                 type: integer
+ *               mode:
+ *                 type: string
+ *                 enum: [interactive, interactive_plain, cta_url, single_select, buttons, template, list, biz]
+ *                 default: interactive
+ *                 description: Wire format used to encode the buttons
  *     responses:
  *       200:
  *         description: Button message sent
+ */
+
+/**
+ * @swagger
+ * /api/whatsapp/chats/send-poll:
+ *   post:
+ *     tags: [Messaging]
+ *     summary: Send poll message
+ *     description: Send a poll message with multiple choice options
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [sessionId, chatId, question, options]
+ *             properties:
+ *               sessionId:
+ *                 type: string
+ *                 example: mysession
+ *               chatId:
+ *                 type: string
+ *                 example: "628123456789"
+ *                 description: Phone number or group JID
+ *               question:
+ *                 type: string
+ *                 example: "What's your favorite color?"
+ *               options:
+ *                 type: array
+ *                 items:
+ *                   type: string
+ *                 minItems: 2
+ *                 example: ["Red", "Blue", "Green", "Yellow"]
+ *               multipleAnswers:
+ *                 type: boolean
+ *                 example: false
+ *                 description: Allow multiple selections
+ *               typingTime:
+ *                 type: integer
+ *                 example: 2000
+ *                 description: Typing indicator duration (ms)
+ *     responses:
+ *       200:
+ *         description: Poll sent successfully
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/SuccessResponse'
+ *       400:
+ *         description: Invalid request data
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ErrorResponse'
+ *       404:
+ *         description: Session not found
+ *       500:
+ *         description: Server error
  */
 
 /**
@@ -1196,7 +1276,7 @@
  *       
  *       ### Connection
  *       ```javascript
- *       const socket = io('ws://your-server:3000');
+ *       const socket = io('ws://your-server:3002');
  *       ```
  *       
  *       ### Subscribe to Session Events
@@ -1213,7 +1293,7 @@
  *       | Event | Description | Payload |
  *       |-------|-------------|---------|
  *       | `qr` | QR code generated for authentication | `{ sessionId, qr, qrCode }` |
- *       | `connection.update` | Connection status changed | `{ sessionId, status, isConnected }` |
+ *       | `connection.update` | Connection status changed; sent on every attempt, including failed retries | `{ sessionId, status, reason?, statusCode?, shouldReconnect?, attempt, nextRetryAt, nextRetryInMs, lastDisconnect, lastConnectedAt }` |
  *       | `message` | New incoming message | `{ sessionId, message, chatId, ... }` |
  *       | `message.sent` | Message sent confirmation | `{ sessionId, messageId, status }` |
  *       | `message.update` | Message status update (delivered/read) | `{ sessionId, messageId, status }` |

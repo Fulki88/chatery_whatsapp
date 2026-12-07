@@ -72,8 +72,8 @@ class WhatsAppManager {
                     data: existingSession.getInfo() 
                 };
             }
-            // Reconnect existing session
-            await existingSession.connect();
+            // Reconnect existing session now: cancels any pending backoff retry
+            await existingSession.connect({ manual: true });
             return { 
                 success: true, 
                 message: 'Reconnecting existing session', 

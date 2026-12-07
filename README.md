@@ -116,7 +116,7 @@ The following data is persisted across container restarts:
 Create a `.env` file in the root directory:
 
 ```env
-PORT=3000
+PORT=3002
 CORS_ORIGIN=*
 
 # Dashboard Authentication
@@ -140,7 +140,7 @@ All WhatsApp API endpoints are protected with API key authentication. Include th
 
 2. Include the header in all API requests:
    ```bash
-   curl -X GET http://localhost:3000/api/whatsapp/sessions \
+   curl -X GET http://localhost:3002/api/whatsapp/sessions \
      -H "X-Api-Key: your_super_secret_key_12345"
    ```
 
@@ -173,20 +173,20 @@ When logging into the dashboard, you'll be prompted to enter your API key (optio
 
 2. **Create a session**
    ```bash
-   curl -X POST http://localhost:3000/api/whatsapp/sessions/mysession/connect \
+   curl -X POST http://localhost:3002/api/whatsapp/sessions/mysession/connect \
      -H "X-Api-Key: your_api_key" \
      -H "Content-Type: application/json"
    ```
 
 3. **Get QR Code** - Open in browser or scan
    ```
-   http://localhost:3000/api/whatsapp/sessions/mysession/qr/image
+   http://localhost:3002/api/whatsapp/sessions/mysession/qr/image
    ```
    Note: QR image endpoint also requires API key. Use curl or include header.
 
 4. **Send a message**
    ```bash
-   curl -X POST http://localhost:3000/api/whatsapp/chats/send-text \
+   curl -X POST http://localhost:3002/api/whatsapp/chats/send-text \
      -H "X-Api-Key: your_api_key" \
      -H "Content-Type: application/json" \
      -d '{"sessionId": "mysession", "chatId": "628123456789", "message": "Hello!"}'
@@ -196,7 +196,7 @@ When logging into the dashboard, you'll be prompted to enter your API key (optio
 
 ## 🎛️ Dashboard
 
-Access the admin dashboard at `http://localhost:3000/dashboard`
+Access the admin dashboard at `http://localhost:3002/dashboard`
 
 ### 🔐 Authentication
 
@@ -233,7 +233,7 @@ The dashboard provides a modern dark-themed interface:
 
 ## 📚 API Documentation
 
-Base URL: `http://localhost:3000/api/whatsapp`
+Base URL: `http://localhost:3002/api/whatsapp`
 
 ### Sessions
 
@@ -522,14 +522,40 @@ POST /chats/send-button
 }
 ```
 
+> **⚠️ Buttons do not work (verified 2026-09-19).** Tested exhaustively against a
+> WhatsApp Business account (`platform: smba`) on a linked-device Baileys session,
+> with the recipient side checked directly in WhatsApp Web:
+>
+> | Format | Server | Recipient |
+> |--------|--------|-----------|
+> | `interactive`, `interactive_plain`, `cta_url`, `single_select` | accepted, ack 3 | "This message couldn't load" |
+> | `buttons` (legacy proto), `template` | no ack, dropped | nothing |
+> | `list`, `biz` (with `<biz>` native_flow stanza) | rejected, stub code 405 | nothing |
+> | **poll** (`/chats/send-poll`) | accepted | **renders, tappable** |
+>
+> Adding `messageVersion`, `messageParamsJson`, a header title, `messageSecret`, or
+> building via `fromObject` changed nothing, and the proto round-trips cleanly
+> through encode/decode — so this is a **server-side entitlement gate**, not a
+> malformed payload. Real interactive buttons require the official WhatsApp Cloud
+> API. The `mode` parameter is kept so the formats can be retried if WhatsApp
+> changes behaviour.
+>
+> **Use [Send Poll](#send-poll-message) instead** for a tappable choice UI; the vote
+> comes back as a `pollUpdateMessage`.
+
+Sent as a raw proto message via `relayMessage`; Baileys 7.x has no helper for buttons
+and silently drops the legacy `buttons` key passed to `sendMessage`.
+
+
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `sessionId` | string | Required. Session ID |
 | `chatId` | string | Required. Phone number or group ID |
 | `text` | string | Required. Button message text |
 | `footer` | string | Optional. Footer text |
-| `buttons` | array | Required. Array of button labels (max 3) |
+| `buttons` | array | Required. Array of button labels (max 3). Also accepts objects with a custom reply id: `[{ "id": "paid", "displayText": "Konfirmasi Diterima" }]` |
 | `typingTime` | number | Optional. Typing duration in ms (default: 0) |
+| `mode` | string | Optional. Wire format: `interactive` (default), `interactive_plain`, `cta_url`, `single_select`, `buttons`, `template`, `list`, `biz`. None render — see warning above |
 
 #### Send Presence Update
 ```http
@@ -931,14 +957,14 @@ POST /groups/revoke-invite
 
 ## 🔌 WebSocket Events
 
-Connect to WebSocket server at `ws://localhost:3000`
+Connect to WebSocket server at `ws://localhost:3002`
 
 ### Connection
 
 ```javascript
 import { io } from 'socket.io-client';
 
-const socket = io('http://localhost:3000');
+const socket = io('http://localhost:3002');
 
 // Subscribe to a session
 socket.emit('subscribe', 'mysession');
@@ -952,7 +978,7 @@ socket.emit('unsubscribe', 'mysession');
 | Event | Description | Payload |
 |-------|-------------|---------|
 | `qr` | QR code generated | `{ sessionId, qrCode, timestamp }` |
-| `connection.update` | Connection status changed | `{ sessionId, status, phoneNumber?, name?, timestamp }` |
+| `connection.update` | Connection status changed; sent on every attempt, including failed retries | `{ sessionId, status, phoneNumber?, name?, reason?, statusCode?, attempt, nextRetryAt, nextRetryInMs, lastDisconnect, lastConnectedAt, timestamp }` |
 | `message` | New message received | `{ sessionId, message, timestamp }` |
 | `message.sent` | Message sent confirmation | `{ sessionId, message, timestamp }` |
 | `message.update` | Message status update (read, delivered) | `{ sessionId, update, timestamp }` |
@@ -968,11 +994,12 @@ socket.emit('unsubscribe', 'mysession');
 | `call` | Incoming call | `{ sessionId, call, timestamp }` |
 | `labels` | Labels updated (business) | `{ sessionId, labels, timestamp }` |
 | `logged.out` | Session logged out | `{ sessionId, message, timestamp }` |
+| `webhook.delivery` | Result of each webhook POST (diagnostics) | `{ sessionId, url, event, ok, status, durationMs, error, attemptedAt, timestamp }` |
 
 ### Example: Listen for Messages
 
 ```javascript
-const socket = io('http://localhost:3000');
+const socket = io('http://localhost:3002');
 
 socket.on('connect', () => {
   console.log('Connected to WebSocket');
@@ -1008,7 +1035,7 @@ socket.on('connection.update', (data) => {
 
 ### WebSocket Test Page
 
-Open `http://localhost:3000/ws-test` in your browser for an interactive WebSocket testing interface.
+Open `http://localhost:3002/ws-test` in your browser for an interactive WebSocket testing interface.
 
 ---
 
@@ -1022,7 +1049,7 @@ Set webhooks when creating or updating a session:
 
 ```bash
 # When creating session with multiple webhooks
-curl -X POST http://localhost:3000/api/whatsapp/sessions/mysession/connect \
+curl -X POST http://localhost:3002/api/whatsapp/sessions/mysession/connect \
   -H "Content-Type: application/json" \
   -d '{
     "metadata": { "userId": "123" },
@@ -1034,7 +1061,7 @@ curl -X POST http://localhost:3000/api/whatsapp/sessions/mysession/connect \
   }'
 
 # Add a webhook to existing session
-curl -X POST http://localhost:3000/api/whatsapp/sessions/mysession/webhooks \
+curl -X POST http://localhost:3002/api/whatsapp/sessions/mysession/webhooks \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://new-webhook.com/endpoint",
@@ -1042,14 +1069,14 @@ curl -X POST http://localhost:3000/api/whatsapp/sessions/mysession/webhooks \
   }'
 
 # Remove a webhook
-curl -X DELETE http://localhost:3000/api/whatsapp/sessions/mysession/webhooks \
+curl -X DELETE http://localhost:3002/api/whatsapp/sessions/mysession/webhooks \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://new-webhook.com/endpoint"
   }'
 
 # Update all webhooks
-curl -X PATCH http://localhost:3000/api/whatsapp/sessions/mysession/config \
+curl -X PATCH http://localhost:3002/api/whatsapp/sessions/mysession/config \
   -H "Content-Type: application/json" \
   -d '{
     "webhooks": [
@@ -1093,11 +1120,16 @@ All configured webhook endpoints will receive POST requests with this format:
 
 | Event | Description |
 |-------|-------------|
-| `connection.update` | Connection status changed (connected, disconnected) |
+| `connection.update` | Connection status changed (`connected`, `disconnected`). Sent only when the status changes, not on each failed reconnect attempt. On disconnect it includes `statusCode`; `shouldReconnect: false` means the session will not retry on its own (logged out, or QR expired before pairing) |
 | `message` | New message received |
 | `message.sent` | Message sent confirmation |
 
 Set `events: ["all"]` to receive all events, or specify individual events per webhook.
+
+Every webhook attempt is also reported on the WebSocket as a `webhook.delivery` event
+(`ok`, HTTP `status` or `null` on a network error, `durationMs`, and `error` holding the
+first 300 characters of a non-2xx response body or the network error message), so you can
+debug deliveries from the session's subscribers without access to the receiving server.
 
 ### WebSocket Stats
 
@@ -1162,7 +1194,7 @@ chatery_backend/
 ```javascript
 const axios = require('axios');
 
-const API_URL = 'http://localhost:3000/api/whatsapp';
+const API_URL = 'http://localhost:3002/api/whatsapp';
 
 // Create session
 async function createSession(sessionId) {
@@ -1192,7 +1224,7 @@ async function getGroups(sessionId) {
 ```python
 import requests
 
-API_URL = 'http://localhost:3000/api/whatsapp'
+API_URL = 'http://localhost:3002/api/whatsapp'
 
 # Create session
 def create_session(session_id):
@@ -1283,11 +1315,11 @@ Your support helps me maintain and improve this project! ❤️
 
 | Resource | URL |
 |----------|-----|
-| 🎛️ Dashboard | http://localhost:3000/dashboard |
-| 📚 API Base URL | http://localhost:3000/api/whatsapp |
-| 🔌 WebSocket Test | http://localhost:3000/ws-test |
-| 📊 WebSocket Stats | http://localhost:3000/api/websocket/stats |
-| ❤️ Health Check | http://localhost:3000/api/health |
+| 🎛️ Dashboard | http://localhost:3002/dashboard |
+| 📚 API Base URL | http://localhost:3002/api/whatsapp |
+| 🔌 WebSocket Test | http://localhost:3002/ws-test |
+| 📊 WebSocket Stats | http://localhost:3002/api/websocket/stats |
+| ❤️ Health Check | http://localhost:3002/api/health |
 
 ---
 
