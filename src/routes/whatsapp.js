@@ -14,7 +14,9 @@ router.get('/sessions', (req, res) => {
                 status: s.status,
                 isConnected: s.isConnected,
                 phoneNumber: s.phoneNumber,
-                name: s.name
+                name: s.name,
+                lastConnectedAt: s.lastConnectedAt,
+                reconnect: s.reconnect
             }))
         });
     } catch (error) {
@@ -74,7 +76,9 @@ router.get('/sessions/:sessionId/status', (req, res) => {
                 phoneNumber: info.phoneNumber,
                 name: info.name,
                 metadata: info.metadata,
-                webhooks: info.webhooks
+                webhooks: info.webhooks,
+                lastConnectedAt: info.lastConnectedAt,
+                reconnect: info.reconnect
             }
         });
     } catch (error) {

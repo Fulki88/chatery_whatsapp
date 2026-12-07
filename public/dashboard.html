@@ -201,9 +201,33 @@
             border-radius: 10px;
             padding: 16px;
             display: flex;
+            flex-wrap: wrap;
             align-items: center;
             gap: 16px;
             transition: all 0.3s ease;
+        }
+
+        .session-retry {
+            flex-basis: 100%;
+            margin-left: 64px;
+            padding: 10px 12px;
+            border-radius: 8px;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px 20px;
+            font-size: 12px;
+            color: var(--text-muted);
+        }
+
+        .session-retry .retry-reason { color: #ff6b78; font-weight: 500; }
+        .session-retry .retry-attempt { color: #c8c8c8; }
+        .session-retry .retry-next { color: var(--warning); font-variant-numeric: tabular-nums; }
+
+        @media (max-width: 600px) {
+            .session-retry { margin-left: 0; }
         }
 
         .session-item:hover {
@@ -260,6 +284,11 @@
         .session-status.qr_ready {
             background: rgba(52, 152, 219, 0.1);
             color: var(--info);
+        }
+
+        .session-status.qr_expired {
+            background: rgba(255, 165, 2, 0.1);
+            color: var(--warning);
         }
 
         .session-actions {
@@ -1295,17 +1324,18 @@
 
             container.innerHTML = sessions.map(session => {
                 const webhookCount = session.webhooks ? session.webhooks.length : 0;
+                const displayName = session.name || session.sessionId;
                 return `
                 <div class="session-item">
-                    <div class="session-avatar">${session.name ? session.name[0].toUpperCase() : session.sessionId[0].toUpperCase()}</div>
+                    <div class="session-avatar">${escapeHtml(displayName[0].toUpperCase())}</div>
                     <div class="session-info">
-                        <div class="session-name">${session.name || session.sessionId}</div>
-                        <div class="session-phone">${session.phoneNumber || session.sessionId}</div>
+                        <div class="session-name">${escapeHtml(displayName)}</div>
+                        <div class="session-phone">${escapeHtml(session.phoneNumber || session.sessionId)}</div>
                         ${webhookCount > 0 ? `<div class="session-webhooks" style="font-size: 11px; color: #10b981;">🔗 ${webhookCount} webhook${webhookCount > 1 ? 's' : ''}</div>` : ''}
                     </div>
-                    <div class="session-status ${session.status}">
+                    <div class="session-status ${escapeHtml(session.status)}">
                         <div class="status-dot ${session.status === 'connected' ? 'connected' : ''}"></div>
-                        ${session.status}
+                        ${session.status === 'qr_expired' ? 'QR expired' : escapeHtml(session.status)}
                     </div>
                     <div class="session-actions">
                         ${session.status === 'qr_ready' ? `
@@ -1325,9 +1355,79 @@
                             🗑️
                         </button>
                     </div>
+                    ${renderRetryInfo(session)}
                 </div>
             `}).join('');
+            updateRetryCountdowns();
         }
+
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, c => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[c]));
+        }
+
+        function timeAgo(iso) {
+            if (!iso) return null;
+            const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+            if (s < 60) return 'just now';
+            const m = Math.round(s / 60);
+            if (m < 60) return `${m}m ago`;
+            const h = Math.round(m / 60);
+            if (h < 48) return `${h}h ago`;
+            return `${Math.round(h / 24)} days ago`;
+        }
+
+        // Client-side deadline per session, from the server's nextRetryInMs
+        // (relative, so the server and browser clocks don't need to agree)
+        const retryDeadlines = {};
+
+        function renderRetryInfo(session) {
+            const r = session.reconnect;
+            delete retryDeadlines[session.sessionId];
+            if (!r || session.status === 'connected') return '';
+
+            const last = r.lastDisconnect;
+            if (!last && session.status !== 'qr_expired') return '';
+
+            const parts = [];
+            if (last) {
+                const code = last.statusCode != null ? ` · ${last.statusCode}` : '';
+                parts.push(`<span class="retry-reason">${escapeHtml(last.message)}${escapeHtml(code)}</span>`);
+            }
+
+            if (session.status === 'qr_expired') {
+                parts.push('<span class="retry-next">QR expired · click Reconnect for a new QR</span>');
+            } else {
+                if (r.attempt > 0) parts.push(`<span class="retry-attempt">Attempt ${r.attempt}</span>`);
+                if (session.status === 'connecting') {
+                    parts.push('<span class="retry-next">Connecting now…</span>');
+                } else if (r.nextRetryInMs != null) {
+                    retryDeadlines[session.sessionId] = Date.now() + r.nextRetryInMs;
+                    parts.push(`<span class="retry-next" data-retry-countdown="${escapeHtml(session.sessionId)}"></span>`);
+                } else {
+                    parts.push('<span class="retry-next">Not retrying · click Reconnect</span>');
+                }
+            }
+
+            const lastConnected = timeAgo(session.lastConnectedAt);
+            parts.push(`<span>Last connected ${lastConnected ? escapeHtml(lastConnected) : '—'}</span>`);
+
+            return `<div class="session-retry">${parts.join('')}</div>`;
+        }
+
+        function updateRetryCountdowns() {
+            document.querySelectorAll('[data-retry-countdown]').forEach(el => {
+                const deadline = retryDeadlines[el.dataset.retryCountdown];
+                if (!deadline) return;
+                const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+                el.textContent = left > 0
+                    ? `Retrying in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`
+                    : 'Retrying now…';
+            });
+        }
+
+        setInterval(updateRetryCountdowns, 1000);
 
         function updateStats() {
             const connected = sessions.filter(s => s.status === 'connected').length;

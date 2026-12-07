@@ -59,6 +59,41 @@ async function readCappedBody(response, maxChars = 300, timeoutMs = 5000) {
 }
 
 /**
+ * WhatsApp Web version, fetched once per process and shared by all sessions.
+ * fetchLatestBaileysVersion() never throws: on failure it resolves to the
+ * version bundled with Baileys. Self-heals: a failed fetch is used for that
+ * connect only and retried on the next one, and invalidateWaVersion() forces a
+ * refetch (called when WhatsApp rejects the client version).
+ */
+let waVersionPromise = null;
+function getWaVersion() {
+    if (!waVersionPromise) {
+        waVersionPromise = fetchLatestBaileysVersion().then((result) => {
+            console.log(`ℹ️ WhatsApp Web version ${result.version.join('.')} (latest=${result.isLatest}${result.error ? ', fetch failed, using bundled' : ''})`);
+            if (result.error) waVersionPromise = null;
+            return result;
+        });
+    }
+    return waVersionPromise;
+}
+function invalidateWaVersion() {
+    waVersionPromise = null;
+}
+
+const RETRY_BASE_MS = 5_000;
+const RETRY_MAX_MS = 10 * 60_000;
+// A connection must stay open this long before the backoff resets
+const STABLE_CONNECTION_MS = 60_000;
+// WhatsApp rejected the client version ("Method Not Allowed")
+const STATUS_VERSION_REJECTED = 405;
+
+/** Exponential backoff with ±20% jitter, capped at RETRY_MAX_MS. */
+function retryDelayMs(attempt) {
+    const base = Math.min(RETRY_BASE_MS * 2 ** (attempt - 1), RETRY_MAX_MS);
+    return Math.min(Math.round(base * (0.8 + Math.random() * 0.4)), RETRY_MAX_MS);
+}
+
+/**
  * WhatsApp Session Class
  * Mengelola satu sesi WhatsApp
  */
@@ -84,6 +119,18 @@ class WhatsAppSession {
         // Tracks ack status of relayed button messages (diagnostics)
         this._buttonAcks = new Map();
 
+        // Reconnect state
+        this._connecting = false;     // a connect() is in flight
+        this._retryTimer = null;      // pending backoff retry
+        this._retryAttempt = 0;       // consecutive failures since the last stable connection
+        this._nextRetryAt = null;     // epoch ms of the pending retry
+        this._stableTimer = null;     // resets the backoff once a connection has held
+        this._authState = null;       // Baileys auth state of the current socket
+        this._lastDisconnect = null;  // { statusCode, message, reason, location, at }
+        this._webhookStatus = null;   // last connection status sent to webhooks
+        this._stopped = false;        // logged out / deleted: never auto-reconnect
+        this.lastConnectedAt = null;  // ISO string, persisted in config.json
+
         // Load config if exists
         this._loadConfig();
     }
@@ -97,6 +144,7 @@ class WhatsAppSession {
                 const config = JSON.parse(fs.readFileSync(this.configFile, 'utf8'));
                 this.metadata = config.metadata || this.metadata;
                 this.webhooks = config.webhooks || this.webhooks;
+                this.lastConnectedAt = config.lastConnectedAt || null;
             }
         } catch (e) {
             console.log(`⚠️ [${this.sessionId}] Could not load config:`, e.message);
@@ -113,7 +161,8 @@ class WhatsAppSession {
             }
             fs.writeFileSync(this.configFile, JSON.stringify({
                 metadata: this.metadata,
-                webhooks: this.webhooks
+                webhooks: this.webhooks,
+                lastConnectedAt: this.lastConnectedAt
             }, null, 2));
         } catch (e) {
             console.log(`⚠️ [${this.sessionId}] Could not save config:`, e.message);
@@ -239,17 +288,29 @@ class WhatsAppSession {
 
     // ==================== CONNECTION ====================
 
-    async connect() {
-        try {
-            // Pastikan folder auth ada
-            if (!fs.existsSync(this.authFolder)) {
-                fs.mkdirSync(this.authFolder, { recursive: true });
-            }
+    /**
+     * Close the current socket after detaching every listener (ours and the
+     * store's), so a replaced socket can never fire events or schedule another
+     * reconnect. Not used from the socket's own 'close' handler: there the
+     * listeners stay so events Baileys flushes after the close still land.
+     */
+    _teardownSocket() {
+        this._clearStableTimer();
+        const sock = this.socket;
+        this.socket = null;
+        if (sock) {
+            try { sock.ev.removeAllListeners(); } catch (e) { /* ignore */ }
+            try { sock.end(undefined); } catch (e) { /* ignore */ }
+        }
+    }
 
-            // Initialize custom in-memory store with sessionId
+    /**
+     * Create the in-memory store once per session (loaded from disk) and start
+     * its periodic save. Reused across reconnects: each new socket re-binds it.
+     */
+    _ensureStore() {
+        if (!this.store) {
             this.store = new BaileysStore(this.sessionId);
-
-            // Load existing store data if available
             if (fs.existsSync(this.storeFile)) {
                 try {
                     this.store.readFromFile(this.storeFile);
@@ -258,7 +319,9 @@ class WhatsAppSession {
                     console.log(`⚠️ [${this.sessionId}] Could not load store file:`, e.message);
                 }
             }
+        }
 
+        if (!this.storeInterval) {
             // Save store periodically (every 30 seconds) and cleanup old media
             this.storeInterval = setInterval(() => {
                 try {
@@ -269,9 +332,100 @@ class WhatsAppSession {
                     // Silent fail
                 }
             }, 30_000);
+        }
+    }
+
+    /** Stop the periodic save and drop the in-memory store (logout). */
+    _disposeStore({ clear = false } = {}) {
+        if (this.storeInterval) {
+            clearInterval(this.storeInterval);
+            this.storeInterval = null;
+        }
+        if (this.store && clear) {
+            this.store.clear();
+        }
+        this.store = null;
+    }
+
+    _clearStableTimer() {
+        if (this._stableTimer) {
+            clearTimeout(this._stableTimer);
+            this._stableTimer = null;
+        }
+    }
+
+    _clearRetryTimer() {
+        if (this._retryTimer) {
+            clearTimeout(this._retryTimer);
+            this._retryTimer = null;
+        }
+        this._nextRetryAt = null;
+    }
+
+    /**
+     * Schedule the next connect() with backoff. Returns the delay in ms,
+     * or null when no retry is scheduled (session stopped).
+     */
+    _scheduleReconnect({ countAsFailure = true } = {}) {
+        this._clearRetryTimer();
+        if (this._stopped) return null;
+
+        let delay;
+        if (countAsFailure) {
+            this._retryAttempt++;
+            delay = retryDelayMs(this._retryAttempt);
+        } else {
+            // e.g. restartRequired right after pairing: reconnect promptly
+            delay = 1_000;
+        }
+
+        this._nextRetryAt = Date.now() + delay;
+        this._retryTimer = setTimeout(() => {
+            this._retryTimer = null;
+            this._nextRetryAt = null;
+            this.connect();
+        }, delay);
+        return delay;
+    }
+
+    /**
+     * Connect (or reconnect) this session.
+     * @param {Object} [opts]
+     * @param {boolean} [opts.manual] user-triggered: cancel any pending retry,
+     *   reset the backoff and connect immediately.
+     */
+    async connect({ manual = false } = {}) {
+        if (manual) {
+            this._clearRetryTimer();
+            this._retryAttempt = 0;
+            this._stopped = false;
+        }
+
+        if (this._connecting) {
+            return { success: true, message: 'Already connecting' };
+        }
+        this._connecting = true;
+
+        try {
+            // Never keep more than one socket per session
+            this._teardownSocket();
+
+            // Pastikan folder auth ada
+            if (!fs.existsSync(this.authFolder)) {
+                fs.mkdirSync(this.authFolder, { recursive: true });
+            }
 
             const { state, saveCreds } = await useMultiFileAuthState(this.authFolder);
-            const { version } = await fetchLatestBaileysVersion();
+            const { version } = await getWaVersion();
+
+            // logout()/delete may have landed while we were waiting
+            if (this._stopped) {
+                return { success: false, message: 'Session stopped' };
+            }
+
+            // One in-memory store per session, reused across reconnects
+            this._ensureStore();
+            this._authState = state;
 
             this.socket = makeWASocket({
                 version,
@@ -290,14 +444,29 @@ class WhatsAppSession {
             return { success: true, message: 'Initializing connection...' };
         } catch (error) {
             console.error(`[${this.sessionId}] Error connecting:`, error);
+            this._teardownSocket();
+            if (this._stopped) {
+                return { success: false, message: error.message };
+            }
             this.connectionStatus = 'error';
+            const delay = this._scheduleReconnect();
+            if (delay !== null) {
+                console.log(`🔄 [${this.sessionId}] Retrying in ${Math.round(delay / 1000)}s (attempt ${this._retryAttempt})`);
+            }
             return { success: false, message: error.message };
+        } finally {
+            this._connecting = false;
         }
     }
 
     _setupEventListeners(saveCreds) {
+        const sock = this.socket;
+
         // Connection update
-        this.socket.ev.on('connection.update', async (update) => {
+        sock.ev.on('connection.update', async (update) => {
+            // Ignore late events from a socket that has been replaced
+            if (sock !== this.socket) return;
+
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
@@ -310,70 +479,139 @@ class WhatsAppSession {
             }
 
             if (connection === 'close') {
-                const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-                
-                console.log(`❌ [${this.sessionId}] Connection closed:`, lastDisconnect?.error?.message);
-                this.connectionStatus = 'disconnected';
+                const error = lastDisconnect?.error;
+                const statusCode = error?.output?.statusCode ?? null;
+                const data = (error?.data && typeof error.data === 'object') ? error.data : {};
+                const message = error?.message || 'Unknown';
+                const loggedOut = statusCode === DisconnectReason.loggedOut;
+                const restartRequired = statusCode === DisconnectReason.restartRequired;
+                // QR codes expired on a session that was never paired: wait for
+                // a manual Reconnect instead of generating QR codes forever.
+                const qrExpired = statusCode === DisconnectReason.timedOut && !this._authState?.creds?.me;
+
+                this._lastDisconnect = {
+                    statusCode,
+                    message,
+                    reason: data.reason ?? null,
+                    location: data.location ?? null,
+                    at: new Date().toISOString()
+                };
+                this.connectionStatus = qrExpired ? 'qr_expired' : 'disconnected';
                 this.qrCode = null;
-                
-                // Emit connection status to WebSocket
-                wsManager.emitConnectionStatus(this.sessionId, 'disconnected', {
-                    reason: lastDisconnect?.error?.message,
-                    shouldReconnect
-                });
-                
-                // Send webhook
-                this._sendWebhook('connection.update', {
-                    status: 'disconnected',
-                    reason: lastDisconnect?.error?.message,
-                    shouldReconnect
-                });
-                
-                if (shouldReconnect) {
-                    console.log(`🔄 [${this.sessionId}] Reconnecting...`);
-                    setTimeout(() => this.connect(), 5000);
+
+                // Drop the reference so late connection.update events from this
+                // socket are ignored. Its other listeners stay attached: Baileys
+                // can still flush buffered messages after the close, and those
+                // must reach the store and webhooks. Baileys is already ending
+                // the socket, so no end() here.
+                this.socket = null;
+                this._clearStableTimer();
+
+                if (statusCode === STATUS_VERSION_REJECTED) {
+                    invalidateWaVersion();
+                }
+
+                let delay = null;
+                if (loggedOut || qrExpired) {
+                    this._stopped = true;
+                    this._clearRetryTimer();
                 } else {
+                    delay = this._scheduleReconnect({ countAsFailure: !restartRequired });
+                }
+
+                console.log(
+                    `❌ [${this.sessionId}] Connection closed: ${message} ` +
+                    `(code=${statusCode}, reason=${data.reason ?? '-'}, location=${data.location ?? '-'})` +
+                    (delay !== null ? ` — attempt ${this._retryAttempt}, retrying in ${Math.round(delay / 1000)}s` : '') +
+                    (qrExpired ? ' — QR expired, waiting for manual reconnect' : '')
+                );
+
+                // Every attempt goes to the dashboard over WebSocket
+                wsManager.emitConnectionStatus(this.sessionId, this.connectionStatus, {
+                    reason: message,
+                    statusCode,
+                    shouldReconnect: delay !== null,
+                    ...this._reconnectInfo()
+                });
+
+                if (loggedOut) {
                     console.log(`🚪 [${this.sessionId}] Logged out.`);
+                    this._webhookStatus = 'logged_out';
+                    // Same shape as before (status 'disconnected', shouldReconnect
+                    // false) so existing webhook consumers keep working
+                    this._sendWebhook('connection.update', {
+                        status: 'disconnected',
+                        reason: message,
+                        statusCode,
+                        shouldReconnect: false
+                    });
                     wsManager.emitLoggedOut(this.sessionId);
+                    // Stop the periodic save first: it would recreate the folder
+                    this._disposeStore({ clear: true });
+                    this.phoneNumber = null;
+                    this.name = null;
                     this.deleteAuthFolder();
+                } else if (this._webhookStatus !== 'disconnected') {
+                    // Webhooks only on a status change, not on every failed retry
+                    this._webhookStatus = 'disconnected';
+                    this._sendWebhook('connection.update', {
+                        status: 'disconnected',
+                        reason: message,
+                        statusCode,
+                        shouldReconnect: delay !== null
+                    });
                 }
             } else if (connection === 'open') {
                 console.log(`✅ [${this.sessionId}] WhatsApp Connected Successfully!`);
                 this.connectionStatus = 'connected';
                 this.qrCode = null;
-                
-                if (this.socket.user) {
-                    this.phoneNumber = this.socket.user.id.split(':')[0];
-                    this.name = this.socket.user.name || 'Unknown';
+                this._clearRetryTimer();
+                // Reset the backoff only once the connection has held, so a
+                // connection that opens and drops right away still backs off
+                this._clearStableTimer();
+                this._stableTimer = setTimeout(() => {
+                    this._stableTimer = null;
+                    this._retryAttempt = 0;
+                }, STABLE_CONNECTION_MS);
+                this.lastConnectedAt = new Date().toISOString();
+                this._saveConfig();
+
+                if (sock.user) {
+                    this.phoneNumber = sock.user.id.split(':')[0];
+                    this.name = sock.user.name || 'Unknown';
                     console.log(`👤 [${this.sessionId}] Connected as: ${this.name} (${this.phoneNumber})`);
                 }
-                
+
                 // Emit connection status to WebSocket
                 wsManager.emitConnectionStatus(this.sessionId, 'connected', {
                     phoneNumber: this.phoneNumber,
-                    name: this.name
+                    name: this.name,
+                    ...this._reconnectInfo()
                 });
-                
-                // Send webhook
-                this._sendWebhook('connection.update', {
-                    status: 'connected',
-                    phoneNumber: this.phoneNumber,
-                    name: this.name
-                });
+
+                // Send webhook only when the status actually changed
+                if (this._webhookStatus !== 'connected') {
+                    this._webhookStatus = 'connected';
+                    this._sendWebhook('connection.update', {
+                        status: 'connected',
+                        phoneNumber: this.phoneNumber,
+                        name: this.name
+                    });
+                }
             } else if (connection === 'connecting') {
                 console.log(`🔄 [${this.sessionId}] Connecting to WhatsApp...`);
                 this.connectionStatus = 'connecting';
                 
                 // Emit connection status to WebSocket
-                wsManager.emitConnectionStatus(this.sessionId, 'connecting');
+                wsManager.emitConnectionStatus(this.sessionId, 'connecting', this._reconnectInfo());
             }
         });
 
         // Save credentials
-        this.socket.ev.on('creds.update', saveCreds);
+        sock.ev.on('creds.update', saveCreds);
 
         // Messages upsert (new messages)
-        this.socket.ev.on('messages.upsert', async (m) => {
+        sock.ev.on('messages.upsert', async (m) => {
             const message = m.messages[0];
             if (!message.key.fromMe && m.type === 'notify') {
                 console.log(`📩 [${this.sessionId}] New message from:`, message.key.remoteJidAlt);
@@ -399,7 +637,7 @@ class WhatsAppSession {
         });
 
         // Messages update (status: read, delivered, etc)
-        this.socket.ev.on('messages.update', (updates) => {
+        sock.ev.on('messages.update', (updates) => {
             for (const u of updates) {
                 const tracked = this._buttonAcks.get(u.key?.id);
                 if (tracked) {
@@ -411,63 +649,63 @@ class WhatsAppSession {
         });
 
         // Message reaction
-        this.socket.ev.on('messages.reaction', (reactions) => {
+        sock.ev.on('messages.reaction', (reactions) => {
             wsManager.emitToSession(this.sessionId, 'message.reaction', { reactions });
         });
 
         // Chats upsert
-        this.socket.ev.on('chats.upsert', (chats) => {
+        sock.ev.on('chats.upsert', (chats) => {
             console.log(`💬 [${this.sessionId}] Chats updated: ${chats.length} chats`);
             wsManager.emitChatsUpsert(this.sessionId, chats);
         });
 
         // Chats update
-        this.socket.ev.on('chats.update', (chats) => {
+        sock.ev.on('chats.update', (chats) => {
             wsManager.emitChatUpdate(this.sessionId, chats);
         });
 
         // Chats delete
-        this.socket.ev.on('chats.delete', (chatIds) => {
+        sock.ev.on('chats.delete', (chatIds) => {
             wsManager.emitChatDelete(this.sessionId, chatIds);
         });
 
         // Contacts upsert
-        this.socket.ev.on('contacts.upsert', (contacts) => {
+        sock.ev.on('contacts.upsert', (contacts) => {
             console.log(`👥 [${this.sessionId}] Contacts updated: ${contacts.length} contacts`);
             wsManager.emitContactUpdate(this.sessionId, contacts);
         });
 
         // Contacts update
-        this.socket.ev.on('contacts.update', (contacts) => {
+        sock.ev.on('contacts.update', (contacts) => {
             wsManager.emitContactUpdate(this.sessionId, contacts);
         });
 
         // Presence update (typing, online, etc)
-        this.socket.ev.on('presence.update', (presence) => {
+        sock.ev.on('presence.update', (presence) => {
             wsManager.emitPresence(this.sessionId, presence);
         });
 
         // Group participants update
-        this.socket.ev.on('group-participants.update', (update) => {
+        sock.ev.on('group-participants.update', (update) => {
             wsManager.emitGroupParticipants(this.sessionId, update);
         });
 
         // Groups update
-        this.socket.ev.on('groups.update', (updates) => {
+        sock.ev.on('groups.update', (updates) => {
             wsManager.emitGroupUpdate(this.sessionId, updates);
         });
 
         // Call events
-        this.socket.ev.on('call', (calls) => {
+        sock.ev.on('call', (calls) => {
             wsManager.emitCall(this.sessionId, calls);
         });
 
         // Labels (for business accounts)
-        this.socket.ev.on('labels.edit', (label) => {
+        sock.ev.on('labels.edit', (label) => {
             wsManager.emitLabels(this.sessionId, { type: 'edit', label });
         });
 
-        this.socket.ev.on('labels.association', (association) => {
+        sock.ev.on('labels.association', (association) => {
             wsManager.emitLabels(this.sessionId, { type: 'association', association });
         });
     }
@@ -482,28 +720,48 @@ class WhatsAppSession {
             qrCode: this.qrCode,
             storeStats: this.store ? this.store.getStats() : null,
             metadata: this.metadata,
-            webhooks: this.webhooks
+            webhooks: this.webhooks,
+            lastConnectedAt: this.lastConnectedAt,
+            reconnect: this._reconnectInfo()
+        };
+    }
+
+    /**
+     * Retry state for the dashboard / WebSocket. nextRetryInMs is computed at
+     * call time so clients don't depend on the server's clock.
+     */
+    _reconnectInfo() {
+        return {
+            attempt: this._retryAttempt,
+            nextRetryAt: this._nextRetryAt ? new Date(this._nextRetryAt).toISOString() : null,
+            nextRetryInMs: this._nextRetryAt ? Math.max(0, this._nextRetryAt - Date.now()) : null,
+            lastDisconnect: this._lastDisconnect,
+            lastConnectedAt: this.lastConnectedAt
         };
     }
 
     async logout() {
         try {
-            if (this.storeInterval) {
-                clearInterval(this.storeInterval);
-            }
-            
-            // Clear store and delete all media files
-            if (this.store) {
-                this.store.clear();
-            }
-            
+            // No more automatic reconnects for this session
+            this._stopped = true;
+            this._clearRetryTimer();
+
+            // Stop the periodic save and clear the store (nothing is flushed:
+            // the auth folder holding store.json is deleted below)
+            this._disposeStore({ clear: true });
+
             // Delete media folder for this session
             this.deleteMediaFolder();
-            
+
             if (this.socket) {
-                await this.socket.logout();
-                this.socket = null;
+                try {
+                    await this.socket.logout();
+                } catch (e) {
+                    // Socket not open (e.g. mid-reconnect): still clean up locally
+                    console.log(`⚠️ [${this.sessionId}] Logout request failed: ${e.message}`);
+                }
             }
+            this._teardownSocket();
             this.deleteAuthFolder();
             this.connectionStatus = 'disconnected';
             this.qrCode = null;

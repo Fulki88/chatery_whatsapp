@@ -1293,7 +1293,7 @@
  *       | Event | Description | Payload |
  *       |-------|-------------|---------|
  *       | `qr` | QR code generated for authentication | `{ sessionId, qr, qrCode }` |
- *       | `connection.update` | Connection status changed | `{ sessionId, status, isConnected }` |
+ *       | `connection.update` | Connection status changed; sent on every attempt, including failed retries | `{ sessionId, status, reason?, statusCode?, shouldReconnect?, attempt, nextRetryAt, nextRetryInMs, lastDisconnect, lastConnectedAt }` |
  *       | `message` | New incoming message | `{ sessionId, message, chatId, ... }` |
  *       | `message.sent` | Message sent confirmation | `{ sessionId, messageId, status }` |
  *       | `message.update` | Message status update (delivered/read) | `{ sessionId, messageId, status }` |

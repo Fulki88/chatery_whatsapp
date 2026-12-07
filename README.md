@@ -978,7 +978,7 @@ socket.emit('unsubscribe', 'mysession');
 | Event | Description | Payload |
 |-------|-------------|---------|
 | `qr` | QR code generated | `{ sessionId, qrCode, timestamp }` |
-| `connection.update` | Connection status changed | `{ sessionId, status, phoneNumber?, name?, timestamp }` |
+| `connection.update` | Connection status changed; sent on every attempt, including failed retries | `{ sessionId, status, phoneNumber?, name?, reason?, statusCode?, attempt, nextRetryAt, nextRetryInMs, lastDisconnect, lastConnectedAt, timestamp }` |
 | `message` | New message received | `{ sessionId, message, timestamp }` |
 | `message.sent` | Message sent confirmation | `{ sessionId, message, timestamp }` |
 | `message.update` | Message status update (read, delivered) | `{ sessionId, update, timestamp }` |
@@ -1120,7 +1120,7 @@ All configured webhook endpoints will receive POST requests with this format:
 
 | Event | Description |
 |-------|-------------|
-| `connection.update` | Connection status changed (connected, disconnected) |
+| `connection.update` | Connection status changed (`connected`, `disconnected`). Sent only when the status changes, not on each failed reconnect attempt. On disconnect it includes `statusCode`; `shouldReconnect: false` means the session will not retry on its own (logged out, or QR expired before pairing) |
 | `message` | New message received |
 | `message.sent` | Message sent confirmation |
 
